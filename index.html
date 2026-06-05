@@ -1,0 +1,309 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Stable Fluids 2D (Stam 1999)</title>
+<script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-gray-900 text-gray-100">
+<main class="max-w-4xl mx-auto p-4">
+  <header class="mb-4">
+    <h1 class="text-2xl font-bold">Stable Fluids 2D</h1>
+    <p class="text-sm text-gray-400">Jos Stam, Real-Time Fluid Dynamics for Games (1999) ベースの簡略実装。Canvas 上をドラッグしてください。</p>
+  </header>
+
+  <div class="flex flex-col md:flex-row gap-4">
+    <div class="flex-shrink-0">
+      <canvas id="cv" width="512" height="512" class="bg-black border border-gray-700 rounded touch-none" aria-label="流体シミュレーション描画領域"></canvas>
+    </div>
+    <div class="flex-1 space-y-3">
+      <div>
+        <label for="dt" class="block text-sm">dt: <span id="dt-v">0.1</span></label>
+        <input id="dt" type="range" min="0.01" max="0.3" step="0.01" value="0.1" class="w-full">
+      </div>
+      <div>
+        <label for="visc" class="block text-sm">粘性 ν: <span id="visc-v">0.0001</span></label>
+        <input id="visc" type="range" min="0" max="0.01" step="0.0001" value="0.0001" class="w-full">
+      </div>
+      <div>
+        <label for="diff" class="block text-sm">拡散: <span id="diff-v">0.0001</span></label>
+        <input id="diff" type="range" min="0" max="0.01" step="0.0001" value="0.0001" class="w-full">
+      </div>
+      <div>
+        <label for="iter" class="block text-sm">反復回数: <span id="iter-v">20</span></label>
+        <input id="iter" type="range" min="4" max="40" step="1" value="20" class="w-full">
+      </div>
+      <div>
+        <label for="force" class="block text-sm">力倍率: <span id="force-v">5</span></label>
+        <input id="force" type="range" min="1" max="20" step="1" value="5" class="w-full">
+      </div>
+      <div class="flex gap-2 pt-2">
+        <button id="pause" class="px-3 py-2 bg-yellow-600 rounded hover:bg-yellow-500">Pause</button>
+        <button id="reset" class="px-3 py-2 bg-red-600 rounded hover:bg-red-500">Reset</button>
+      </div>
+      <p class="text-xs text-gray-500 pt-2">境界 0 固定。色相は時間変化。データは端末内のみ保存。</p>
+    </div>
+  </div>
+</main>
+
+<script>
+(() => {
+  const N = 64; // grid size
+  const SIZE = (N+2) * (N+2);
+  const IX = (i,j) => i + (N+2)*j;
+  const KEY = 'app-factory-stable-fluids-2d-v1';
+
+  const cv = document.getElementById('cv');
+  const ctx = cv.getContext('2d');
+  const img = ctx.createImageData(N+2, N+2);
+
+  let u = new Float32Array(SIZE);
+  let v = new Float32Array(SIZE);
+  let u_prev = new Float32Array(SIZE);
+  let v_prev = new Float32Array(SIZE);
+  let dR = new Float32Array(SIZE);
+  let dG = new Float32Array(SIZE);
+  let dB = new Float32Array(SIZE);
+  let dR_prev = new Float32Array(SIZE);
+  let dG_prev = new Float32Array(SIZE);
+  let dB_prev = new Float32Array(SIZE);
+
+  let params = { dt: 0.1, visc: 0.0001, diff: 0.0001, iter: 20, force: 5 };
+  try {
+    const saved = JSON.parse(localStorage.getItem(KEY) || 'null');
+    if (saved) params = Object.assign(params, saved);
+  } catch(e){}
+
+  const $ = id => document.getElementById(id);
+  const bind = (id, key, parser) => {
+    const el = $(id), out = $(id+'-v');
+    el.value = params[key];
+    out.textContent = params[key];
+    el.addEventListener('input', () => {
+      params[key] = parser(el.value);
+      out.textContent = params[key];
+      save();
+    });
+  };
+  bind('dt', 'dt', parseFloat);
+  bind('visc', 'visc', parseFloat);
+  bind('diff', 'diff', parseFloat);
+  bind('iter', 'iter', v => parseInt(v,10));
+  bind('force', 'force', parseFloat);
+
+  function save() {
+    try { localStorage.setItem(KEY, JSON.stringify(params)); } catch(e){}
+  }
+
+  function setBnd(b, x) {
+    for (let i=1; i<=N; i++) {
+      x[IX(0,   i)] = b===1 ? -x[IX(1,i)] : x[IX(1,i)];
+      x[IX(N+1, i)] = b===1 ? -x[IX(N,i)] : x[IX(N,i)];
+      x[IX(i, 0  )] = b===2 ? -x[IX(i,1)] : x[IX(i,1)];
+      x[IX(i, N+1)] = b===2 ? -x[IX(i,N)] : x[IX(i,N)];
+    }
+    x[IX(0,0)] = 0.5*(x[IX(1,0)] + x[IX(0,1)]);
+    x[IX(0,N+1)] = 0.5*(x[IX(1,N+1)] + x[IX(0,N)]);
+    x[IX(N+1,0)] = 0.5*(x[IX(N,0)] + x[IX(N+1,1)]);
+    x[IX(N+1,N+1)] = 0.5*(x[IX(N,N+1)] + x[IX(N+1,N)]);
+  }
+
+  function linSolve(b, x, x0, a, c, iter) {
+    const cRecip = 1/c;
+    for (let k=0; k<iter; k++) {
+      for (let i=1; i<=N; i++) {
+        for (let j=1; j<=N; j++) {
+          x[IX(i,j)] = (x0[IX(i,j)] + a*(x[IX(i-1,j)] + x[IX(i+1,j)] + x[IX(i,j-1)] + x[IX(i,j+1)])) * cRecip;
+        }
+      }
+      setBnd(b, x);
+    }
+  }
+
+  function diffuse(b, x, x0, diff, dt, iter) {
+    const a = dt * diff * N * N;
+    linSolve(b, x, x0, a, 1 + 4*a, iter);
+  }
+
+  function advect(b, d, d0, u, v, dt) {
+    const dt0 = dt * N;
+    for (let i=1; i<=N; i++) {
+      for (let j=1; j<=N; j++) {
+        let x = i - dt0*u[IX(i,j)];
+        let y = j - dt0*v[IX(i,j)];
+        if (x < 0.5) x = 0.5;
+        if (x > N+0.5) x = N+0.5;
+        const i0 = Math.floor(x), i1 = i0+1;
+        if (y < 0.5) y = 0.5;
+        if (y > N+0.5) y = N+0.5;
+        const j0 = Math.floor(y), j1 = j0+1;
+        const s1 = x - i0, s0 = 1 - s1;
+        const t1 = y - j0, t0 = 1 - t1;
+        d[IX(i,j)] = s0*(t0*d0[IX(i0,j0)] + t1*d0[IX(i0,j1)]) + s1*(t0*d0[IX(i1,j0)] + t1*d0[IX(i1,j1)]);
+      }
+    }
+    setBnd(b, d);
+  }
+
+  function project(u, v, p, div, iter) {
+    const h = 1/N;
+    for (let i=1; i<=N; i++) {
+      for (let j=1; j<=N; j++) {
+        div[IX(i,j)] = -0.5*h*(u[IX(i+1,j)] - u[IX(i-1,j)] + v[IX(i,j+1)] - v[IX(i,j-1)]);
+        p[IX(i,j)] = 0;
+      }
+    }
+    setBnd(0, div);
+    setBnd(0, p);
+    linSolve(0, p, div, 1, 4, iter);
+    for (let i=1; i<=N; i++) {
+      for (let j=1; j<=N; j++) {
+        u[IX(i,j)] -= 0.5*(p[IX(i+1,j)] - p[IX(i-1,j)])/h;
+        v[IX(i,j)] -= 0.5*(p[IX(i,j+1)] - p[IX(i,j-1)])/h;
+      }
+    }
+    setBnd(1, u);
+    setBnd(2, v);
+  }
+
+  function velStep(u, v, u0, v0, visc, dt, iter) {
+    [u, u0] = [u0, u]; diffuse(1, u, u0, visc, dt, iter);
+    [v, v0] = [v0, v]; diffuse(2, v, v0, visc, dt, iter);
+    // note: we work in-place via main fields, simplified below
+  }
+
+  // simpler: dedicated step using current arrays
+  function step() {
+    const { dt, visc, diff, iter } = params;
+    // velocity diffuse
+    diffuse(1, u_prev, u, visc, dt, iter);
+    diffuse(2, v_prev, v, visc, dt, iter);
+    // project on u_prev, v_prev
+    project(u_prev, v_prev, u, v, iter);
+    // advect velocity
+    advect(1, u, u_prev, u_prev, v_prev, dt);
+    advect(2, v, v_prev, u_prev, v_prev, dt);
+    project(u, v, u_prev, v_prev, iter);
+    // dye diffuse + advect for each channel
+    for (const [d, dp] of [[dR,dR_prev],[dG,dG_prev],[dB,dB_prev]]) {
+      diffuse(0, dp, d, diff, dt, iter);
+      advect(0, d, dp, u, v, dt);
+    }
+  }
+
+  // input
+  let dragging = false;
+  let lastX = 0, lastY = 0;
+  let timeT = 0;
+
+  function hsvToRgb(h, s, val) {
+    let r,g,b;
+    const i = Math.floor(h*6);
+    const f = h*6 - i;
+    const p = val*(1-s);
+    const q = val*(1-f*s);
+    const t = val*(1-(1-f)*s);
+    switch(i%6){
+      case 0: r=val; g=t; b=p; break;
+      case 1: r=q; g=val; b=p; break;
+      case 2: r=p; g=val; b=t; break;
+      case 3: r=p; g=q; b=val; break;
+      case 4: r=t; g=p; b=val; break;
+      case 5: r=val; g=p; b=q; break;
+    }
+    return [r,g,b];
+  }
+
+  function addInput(cx, cy, dx, dy) {
+    const i = Math.max(1, Math.min(N, Math.floor(cx / cv.width * N) + 1));
+    const j = Math.max(1, Math.min(N, Math.floor(cy / cv.height * N) + 1));
+    const f = params.force;
+    u[IX(i,j)] += dx * f;
+    v[IX(i,j)] += dy * f;
+    const [r,g,b] = hsvToRgb((timeT*0.05) % 1, 0.9, 1.0);
+    dR[IX(i,j)] += r * 50;
+    dG[IX(i,j)] += g * 50;
+    dB[IX(i,j)] += b * 50;
+  }
+
+  function getPos(e) {
+    const r = cv.getBoundingClientRect();
+    const t = e.touches ? e.touches[0] : e;
+    return [t.clientX - r.left, t.clientY - r.top];
+  }
+
+  cv.addEventListener('mousedown', e => { dragging = true; [lastX,lastY] = getPos(e); });
+  cv.addEventListener('mouseup',   () => dragging = false);
+  cv.addEventListener('mouseleave',() => dragging = false);
+  cv.addEventListener('mousemove', e => {
+    if (!dragging) return;
+    const [x,y] = getPos(e);
+    addInput(x, y, (x-lastX)*0.5, (y-lastY)*0.5);
+    lastX = x; lastY = y;
+  });
+  cv.addEventListener('touchstart', e => { e.preventDefault(); dragging = true; [lastX,lastY] = getPos(e); }, {passive:false});
+  cv.addEventListener('touchend',   () => dragging = false);
+  cv.addEventListener('touchmove',  e => {
+    e.preventDefault();
+    if (!dragging) return;
+    const [x,y] = getPos(e);
+    addInput(x, y, (x-lastX)*0.5, (y-lastY)*0.5);
+    lastX = x; lastY = y;
+  }, {passive:false});
+
+  function render() {
+    const data = img.data;
+    for (let j=0; j<N+2; j++) {
+      for (let i=0; i<N+2; i++) {
+        const k = IX(i,j);
+        const idx = (j*(N+2) + i)*4;
+        const r = Math.max(0, Math.min(255, dR[k]));
+        const g = Math.max(0, Math.min(255, dG[k]));
+        const b = Math.max(0, Math.min(255, dB[k]));
+        data[idx]   = r;
+        data[idx+1] = g;
+        data[idx+2] = b;
+        data[idx+3] = 255;
+      }
+    }
+    // draw small image then scale up
+    const off = document.createElement('canvas');
+    off.width = N+2; off.height = N+2;
+    off.getContext('2d').putImageData(img, 0, 0);
+    ctx.imageSmoothingEnabled = true;
+    ctx.drawImage(off, 0, 0, cv.width, cv.height);
+  }
+
+  let paused = false;
+  function loop() {
+    if (!paused) {
+      step();
+      timeT += 1;
+      // slow decay for dye
+      for (let k=0; k<SIZE; k++) {
+        dR[k] *= 0.995;
+        dG[k] *= 0.995;
+        dB[k] *= 0.995;
+      }
+    }
+    render();
+    requestAnimationFrame(loop);
+  }
+
+  $('pause').addEventListener('click', () => {
+    paused = !paused;
+    $('pause').textContent = paused ? 'Resume' : 'Pause';
+  });
+  $('reset').addEventListener('click', () => {
+    u.fill(0); v.fill(0); u_prev.fill(0); v_prev.fill(0);
+    dR.fill(0); dG.fill(0); dB.fill(0);
+    dR_prev.fill(0); dG_prev.fill(0); dB_prev.fill(0);
+    timeT = 0;
+  });
+
+  loop();
+})();
+</script>
+</body>
+</html>
